@@ -3,6 +3,7 @@ const { execFile, spawn } = require('node:child_process');
 const { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, unlinkSync, readdirSync } = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { createCipheriv, createDecipheriv, randomBytes, randomUUID } = require('node:crypto');
 const { defaultDBeaverPath, resolveDBeaverPath, readDBeaverConnections, mergeDBeaverConnections } = require('./dbeaver-import');
 const { csvLine, writeCsv } = require('./csv');
@@ -57,6 +58,8 @@ const isConnectionColor = (value) => connectionColors.has(String(value || '').to
 const encryptedConnectionsVersion = 2;
 const packageJson = require('../package.json');
 const githubRepo = getGitHubRepoFromPackage(packageJson);
+const rendererPath = path.join(__dirname, 'renderer', 'index.html');
+const rendererUrl = pathToFileURL(rendererPath).href;
 
 function getGitHubRepoFromPackage(pkg) {
   const rawUrl = String(pkg?.repository?.url || pkg?.homepage || '').trim();
@@ -493,12 +496,11 @@ function buildSshCommand(connection, sessionId) {
     args.push('-i', resolveHomePath(connection.keyPath));
   }
 
-  args.push(`${connection.user}@${connection.host}`);
+  args.push('--', `${connection.user}@${connection.host}`);
 
-  if (connection.password && !connection.keyPath) {
+  if (connection.password && !connection.keyPath && process.platform !== 'win32') {
     const askpassPath = path.join(app.getPath('userData'), `ssh-askpass-${sessionId}.sh`);
-    writeFileSync(askpassPath, '#!/bin/sh\nprintf "%s\\n" "$REMYSQL_SSH_PASSWORD"\n');
-    chmodSync(askpassPath, 0o700);
+    writeFileSync(askpassPath, '#!/bin/sh\nprintf "%s\\n" "$REMYSQL_SSH_PASSWORD"\n', { mode: 0o700, flag: 'wx' });
 
     return {
       command,
@@ -534,7 +536,7 @@ function buildSshTerminalCommand(connection) {
     args.push('-i', resolveHomePath(connection.keyPath));
   }
 
-  args.push(`${connection.user}@${connection.host}`);
+  args.push('--', `${connection.user}@${connection.host}`);
   return [resolveExecutable('ssh'), ...args].map(shellQuote).join(' ');
 }
 
@@ -675,14 +677,13 @@ async function startDatabaseSshTunnel(connection) {
     args.push('-i', resolveHomePath(tunnel.keyPath));
   }
 
-  args.push(`${tunnel.user}@${tunnel.host}`);
+  args.push('--', `${tunnel.user}@${tunnel.host}`);
 
   let cleanup = null;
   const env = {};
   if (tunnel.password && !tunnel.keyPath) {
     const askpassPath = path.join(app.getPath('userData'), `ssh-tunnel-askpass-${sessionId}.sh`);
-    writeFileSync(askpassPath, '#!/bin/sh\nprintf "%s\\n" "$REMYSQL_SSH_PASSWORD"\n');
-    chmodSync(askpassPath, 0o700);
+    writeFileSync(askpassPath, '#!/bin/sh\nprintf "%s\\n" "$REMYSQL_SSH_PASSWORD"\n', { mode: 0o700, flag: 'wx' });
     env.SSH_ASKPASS = askpassPath;
     env.SSH_ASKPASS_REQUIRE = 'force';
     env.DISPLAY = process.env.DISPLAY || ':0';
@@ -1686,11 +1687,24 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      sandbox: true
     }
   });
 
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  const { webContents } = mainWindow;
+  webContents.on('will-frame-navigate', (event) => event.preventDefault());
+  webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
+    callback(contents === webContents && permission === 'clipboard-sanitized-write'
+      && details.isMainFrame && details.requestingUrl === rendererUrl);
+  });
+  webContents.session.setPermissionCheckHandler((contents, permission, _origin, details) => (
+    contents === webContents && permission === 'clipboard-sanitized-write'
+    && details.isMainFrame && details.requestingUrl === rendererUrl
+  ));
+
+  mainWindow.loadFile(rendererPath);
 }
 
 async function openConnectionDialog() {
@@ -1767,11 +1781,22 @@ function createMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-ipcMain.handle('connections:list', () => readConnections());
+function handleRendererRequest(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    const contents = mainWindow?.webContents;
+    const frame = event.senderFrame;
+    if (!contents || event.sender !== contents || !frame || frame !== contents.mainFrame || frame.url !== rendererUrl) {
+      throw new Error('IPC-verzoek van een onbekend venster geweigerd.');
+    }
+    return handler(event, ...args);
+  });
+}
 
-ipcMain.handle('dbeaver:default-path', () => defaultDBeaverPath());
+handleRendererRequest('connections:list', () => readConnections());
 
-ipcMain.handle('dbeaver:choose-directory', async (_event, directory) => {
+handleRendererRequest('dbeaver:default-path', () => defaultDBeaverPath());
+
+handleRendererRequest('dbeaver:choose-directory', async (_event, directory) => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Kies de DBeaver .dbeaver-map',
     defaultPath: resolveDBeaverPath(directory),
@@ -1780,32 +1805,33 @@ ipcMain.handle('dbeaver:choose-directory', async (_event, directory) => {
   return result.canceled ? null : result.filePaths[0];
 });
 
-ipcMain.handle('dbeaver:import', (_event, directory) => {
+handleRendererRequest('dbeaver:import', (_event, directory) => {
   const imported = readDBeaverConnections(directory);
   const result = mergeDBeaverConnections(imported, readConnections(), normalizeConnection, sameConnection);
   if (result.results.some((entry) => entry.status === 'imported')) writeConnections(result.connections);
   return { ...result, connections: normalizeConnectionPositions(result.connections) };
 });
 
-ipcMain.handle('app:info', () => ({
+handleRendererRequest('app:info', () => ({
   name: app.name,
   version: app.getVersion(),
   changelog: readChangelog(),
   updateRepository: githubRepo
 }));
 
-ipcMain.handle('app:check-updates', () => checkForUpdates());
+handleRendererRequest('app:check-updates', () => checkForUpdates());
 
-ipcMain.handle('app:open-external', async (_event, url) => {
-  const target = String(url || '');
-  if (!/^https?:\/\//i.test(target)) {
+handleRendererRequest('app:open-external', async (_event, url) => {
+  const target = URL.parse(String(url || ''));
+  if (!githubRepo || target?.origin !== 'https://github.com' || target.username || target.password
+      || !target.pathname.startsWith(`/${githubRepo}/releases/`)) {
     throw new Error('Ongeldige externe link.');
   }
-  await shell.openExternal(target);
+  await shell.openExternal(target.href);
   return { ok: true };
 });
 
-ipcMain.handle('connections:add', async (_event, connection) => {
+handleRendererRequest('connections:add', async (_event, connection) => {
   const normalized = normalizeConnection(connection);
   const tables = normalized.type === 'ssh' ? [] : await getTables(normalized);
   const connections = readConnections();
@@ -1821,13 +1847,13 @@ ipcMain.handle('connections:add', async (_event, connection) => {
   };
 });
 
-ipcMain.handle('connections:remove', (_event, connectionId) => {
+handleRendererRequest('connections:remove', (_event, connectionId) => {
   const nextConnections = readConnections().filter((connection) => connection.id !== connectionId);
   writeConnections(nextConnections);
   return nextConnections;
 });
 
-ipcMain.handle('connections:duplicate', async (_event, connectionId) => {
+handleRendererRequest('connections:duplicate', async (_event, connectionId) => {
   const connections = readConnections();
   const source = connections.find((connection) => connection.id === connectionId);
   if (!source) {
@@ -1850,7 +1876,7 @@ ipcMain.handle('connections:duplicate', async (_event, connectionId) => {
   };
 });
 
-ipcMain.handle('connections:update-background', (_event, { connectionId, backgroundColor }) => {
+handleRendererRequest('connections:update-background', (_event, { connectionId, backgroundColor }) => {
   if (!isConnectionColor(backgroundColor)) {
     throw new Error('Ongeldige kleur.');
   }
@@ -1866,14 +1892,14 @@ ipcMain.handle('connections:update-background', (_event, { connectionId, backgro
   return nextConnections;
 });
 
-ipcMain.handle('connections:group', (_event, { sourceConnectionId, targetConnectionId }) => {
+handleRendererRequest('connections:group', (_event, { sourceConnectionId, targetConnectionId }) => {
   const { connections: nextConnections, groupId } = groupConnectionList(readConnections(), sourceConnectionId, targetConnectionId);
 
   writeConnections(nextConnections);
   return { connections: nextConnections, groupId };
 });
 
-ipcMain.handle('connections:move', (_event, { sourceConnectionId, targetConnectionId, targetGroupId, placement }) => {
+handleRendererRequest('connections:move', (_event, { sourceConnectionId, targetConnectionId, targetGroupId, placement }) => {
   const normalizedPlacement = ['before', 'after', 'inside'].includes(placement) ? placement : 'after';
   const connections = readConnections();
   const source = connections.find((connection) => connection.id === sourceConnectionId);
@@ -1929,7 +1955,7 @@ ipcMain.handle('connections:move', (_event, { sourceConnectionId, targetConnecti
   return nextConnections;
 });
 
-ipcMain.handle('connections:update-group-name', (_event, { groupId, groupName }) => {
+handleRendererRequest('connections:update-group-name', (_event, { groupId, groupName }) => {
   const normalizedGroupId = String(groupId || '');
   const normalizedGroupName = String(groupName || '').trim() || 'Groep';
 
@@ -1947,7 +1973,7 @@ ipcMain.handle('connections:update-group-name', (_event, { groupId, groupName })
   return nextConnections;
 });
 
-ipcMain.handle('ssh:start', (_event, payload) => {
+handleRendererRequest('ssh:start', (_event, payload) => {
   const connection = payload?.connection || payload;
   const cols = clamp(payload?.cols || 100, 20, 300);
   const rows = clamp(payload?.rows || 30, 5, 120);
@@ -1976,7 +2002,6 @@ ipcMain.handle('ssh:start', (_event, payload) => {
     cleanup?.();
   };
   let diagnosticOutput = `auth=${authMode}; host=${normalized.host}; port=${normalized.port}; user=${normalized.user}; command=${command}`;
-  let passwordSent = false;
   mainWindow?.webContents.send('ssh:data', {
     sessionId,
     data: `SSH diagnose: ${normalized.user}@${normalized.host}:${normalized.port} via ${authMode}\r\n`
@@ -1986,11 +2011,6 @@ ipcMain.handle('ssh:start', (_event, payload) => {
     const text = String(data);
     diagnosticOutput = `${diagnosticOutput}${text}`.slice(-6000);
     mainWindow?.webContents.send('ssh:data', { sessionId, data: text });
-
-    if (!passwordSent && normalized.password && !normalized.keyPath && /password[: ]*$/i.test(text.trim())) {
-      passwordSent = true;
-      ptyProcess.write(`${normalized.password}\r`);
-    }
   };
 
   ptyProcess.onData(sendData);
@@ -2010,19 +2030,22 @@ ipcMain.handle('ssh:start', (_event, payload) => {
   return { sessionId };
 });
 
-ipcMain.handle('ssh:open-terminal', async (_event, connection) => {
+handleRendererRequest('ssh:open-terminal', async (_event, connection) => {
   const normalized = normalizeConnection({ ...connection, type: 'ssh' });
   const command = buildSshTerminalCommand(normalized);
-  const title = String(normalized.name || getConnectionLabel(normalized)).replaceAll('"', '\\"');
+  const title = normalized.name.replace(/[\x00-\x1f\x7f]/g, '');
+  const terminalCommand = `printf '\\033]0;%s\\007' ${shellQuote(title)}; ${command}`;
   const script = [
-    'tell application "Terminal"',
-    'activate',
-    `do script "printf '\\\\e]0;${title}\\\\a'; ${command}"`,
-    'end tell'
+    'on run argv',
+    '  tell application "Terminal"',
+    '    activate',
+    '    do script (item 1 of argv)',
+    '  end tell',
+    'end run'
   ].join('\n');
 
   return new Promise((resolve, reject) => {
-    const child = spawn('osascript', ['-e', script], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn('/usr/bin/osascript', ['-e', script, terminalCommand], { stdio: ['ignore', 'ignore', 'pipe'] });
     let errorOutput = '';
     child.stderr.on('data', (data) => {
       errorOutput += data.toString();
@@ -2038,7 +2061,7 @@ ipcMain.handle('ssh:open-terminal', async (_event, connection) => {
   });
 });
 
-ipcMain.handle('ssh:write', (_event, { sessionId, data }) => {
+handleRendererRequest('ssh:write', (_event, { sessionId, data }) => {
   const session = sshSessions.get(sessionId);
   if (session?.ptyProcess) {
     session.ptyProcess.write(String(data || ''));
@@ -2047,14 +2070,14 @@ ipcMain.handle('ssh:write', (_event, { sessionId, data }) => {
   }
 });
 
-ipcMain.handle('ssh:resize', (_event, { sessionId, cols, rows }) => {
+handleRendererRequest('ssh:resize', (_event, { sessionId, cols, rows }) => {
   const session = sshSessions.get(sessionId);
   if (session?.ptyProcess) {
     session.ptyProcess.resize(clamp(cols, 20, 300), clamp(rows, 5, 120));
   }
 });
 
-ipcMain.handle('ssh:stop', (_event, sessionId) => {
+handleRendererRequest('ssh:stop', (_event, sessionId) => {
   const session = sshSessions.get(sessionId);
   if (session?.ptyProcess) {
     session.ptyProcess.kill();
@@ -2065,17 +2088,17 @@ ipcMain.handle('ssh:stop', (_event, sessionId) => {
   sshSessions.delete(sessionId);
 });
 
-ipcMain.handle('database:schema', async (_event, connection) => {
+handleRendererRequest('database:schema', async (_event, connection) => {
   const tables = await getTables(connection);
   return { tables };
 });
 
-ipcMain.handle('database:relation-rows', async (_event, { connection, tableName, columnName, value }) => {
+handleRendererRequest('database:relation-rows', async (_event, { connection, tableName, columnName, value }) => {
   const rows = await getRelationRows(connection, tableName, columnName, value);
   return { rows };
 });
 
-ipcMain.handle('database:table', async (_event, { connection, tableName, filter, limit, columnFilter, sort }) => {
+handleRendererRequest('database:table', async (_event, { connection, tableName, filter, limit, columnFilter, sort }) => {
   const [columns, data, outgoingKeys, incomingKeys] = await Promise.all([
     getColumns(connection, tableName),
     getData(connection, tableName, filter, limit, columnFilter, sort),
@@ -2097,7 +2120,8 @@ ipcMain.handle('database:table', async (_event, { connection, tableName, filter,
   };
 });
 
-ipcMain.handle('database:update-rows', async (_event, { connection, tableName, updates }) => {
+handleRendererRequest('database:update-rows', async (_event, { connection, tableName, updates }) => {
+  assertWritableConnection(connection);
   const results = [];
   for (const { setValues, whereValues } of updates) {
     try {
@@ -2114,7 +2138,8 @@ ipcMain.handle('database:update-rows', async (_event, { connection, tableName, u
   return results;
 });
 
-ipcMain.handle('database:insert-rows', async (_event, { connection, tableName, rows }) => {
+handleRendererRequest('database:insert-rows', async (_event, { connection, tableName, rows }) => {
+  assertWritableConnection(connection);
   const results = [];
   for (const row of rows) {
     try {
@@ -2131,7 +2156,8 @@ ipcMain.handle('database:insert-rows', async (_event, { connection, tableName, r
   return results;
 });
 
-ipcMain.handle('database:delete-rows', async (_event, { connection, tableName, rows }) => {
+handleRendererRequest('database:delete-rows', async (_event, { connection, tableName, rows }) => {
+  assertWritableConnection(connection);
   const results = [];
   for (const row of rows) {
     try {
@@ -2148,17 +2174,18 @@ ipcMain.handle('database:delete-rows', async (_event, { connection, tableName, r
   return results;
 });
 
-ipcMain.handle('database:truncate-table', async (_event, { connection, tableName }) => {
+handleRendererRequest('database:truncate-table', async (_event, { connection, tableName }) => {
   return truncateTable(connection, tableName);
 });
 
-ipcMain.handle('database:drop-table', async (_event, { connection, tableName }) => {
+handleRendererRequest('database:drop-table', async (_event, { connection, tableName }) => {
   return dropTable(connection, tableName);
 });
 
-ipcMain.handle('database:export-csv', async (_event, payload) => saveCsv(payload));
+handleRendererRequest('database:export-csv', async (_event, payload) => saveCsv(payload));
 
-ipcMain.handle('database:run-sql', async (_event, { connection, sql }) => {
+handleRendererRequest('database:run-sql', async (_event, { connection, sql }) => {
+  assertWritableConnection(connection);
   const trimmed = String(sql || '').trim();
   if (!trimmed) throw new Error('Geen SQL opgegeven.');
 
@@ -2180,7 +2207,7 @@ ipcMain.handle('database:run-sql', async (_event, { connection, sql }) => {
   }
 });
 
-ipcMain.handle('database:backup-table', async (_event, { connection, tableName }) => {
+handleRendererRequest('database:backup-table', async (_event, { connection, tableName }) => {
   if (!tableName) {
     throw new Error('Geen tabel gekozen.');
   }

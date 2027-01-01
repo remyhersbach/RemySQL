@@ -51,8 +51,12 @@ function mainHarness(t) {
     __dirname: path.dirname(filename), Buffer, process, console, setTimeout, clearTimeout, URL
   });
   vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
+  const senderFrame = { url: vm.runInContext('rendererUrl', context) };
+  const sender = { mainFrame: senderFrame };
+  context.testWindow = { webContents: sender };
+  vm.runInContext('mainWindow = testWindow', context);
   return {
-    invoke: (name, ...args) => handlers.get(name)(null, ...args),
+    invoke: (name, ...args) => handlers.get(name)({ sender, senderFrame }, ...args),
     normalize: (value, options) => context.normalizeConnection(value, options),
     storage: path.join(dir, 'connections.json')
   };

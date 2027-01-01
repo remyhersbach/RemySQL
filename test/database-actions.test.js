@@ -24,7 +24,14 @@ function harness(saveResult) {
     __dirname: path.dirname(filename), Buffer, process, console, setTimeout, clearTimeout, URL
   });
   vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
-  return { context, handlers };
+  const senderFrame = { url: vm.runInContext('rendererUrl', context) };
+  const sender = { mainFrame: senderFrame };
+  context.testWindow = { webContents: sender };
+  vm.runInContext('mainWindow = testWindow', context);
+  return {
+    context, handlers, sender, senderFrame,
+    invoke: (name, ...args) => handlers.get(name)({ sender, senderFrame }, ...args)
+  };
 }
 
 function temporaryDirectory(t) {
@@ -46,13 +53,13 @@ for (const driver of ['sqlite', 'mariadb']) {
   });
 
   test(`${driver}: drop quotes identifiers and blocks read-only connections and views`, async () => {
-    const { context, handlers } = harness();
+    const { context, invoke } = harness();
     const name = driver === 'sqlite' ? 'a"b' : 'a`b';
     context.getTables = async () => [{ name, type: driver === 'sqlite' ? 'table' : 'base table' }, { name: 'view', type: 'view' }];
     const queries = [];
     context.runSqlite = context.runMariaDb = async (_, query) => { queries.push(query); };
     const connection = { type: driver, path: 'unused' };
-    const drop = (connection, tableName) => handlers.get('database:drop-table')(null, { connection, tableName });
+    const drop = (connection, tableName) => invoke('database:drop-table', { connection, tableName });
     await drop(connection, name);
     assert.equal(queries[0], driver === 'sqlite' ? 'DROP TABLE "a""b";' : 'DROP TABLE `a``b`;');
     await assert.rejects(drop({ ...connection, readOnly: true }, name), /Alleen lezen/);
@@ -61,6 +68,32 @@ for (const driver of ['sqlite', 'mariadb']) {
     assert.equal(queries.length, 1);
   });
 }
+
+test('database IPC accepts only the application main frame at its local URL', () => {
+  const { context, handlers, invoke, sender, senderFrame } = harness();
+  context.getTables = () => ['sample'];
+  const schema = handlers.get('database:schema');
+  const connection = { type: 'sqlite' };
+  for (const event of [
+    { sender: {}, senderFrame },
+    { sender, senderFrame: { ...senderFrame } },
+    { sender, senderFrame: null }
+  ]) {
+    assert.throws(() => schema(event, connection), /onbekend venster/);
+  }
+  const localUrl = senderFrame.url;
+  senderFrame.url = 'https://example.test/';
+  assert.throws(() => schema({ sender, senderFrame }, connection), /onbekend venster/);
+  senderFrame.url = localUrl;
+  return assert.doesNotReject(invoke('database:schema', connection));
+});
+
+test('read-only connections reject row mutations and custom SQL before calling a driver', async () => {
+  const { invoke } = harness();
+  for (const channel of ['update-rows', 'insert-rows', 'delete-rows', 'run-sql']) {
+    await assert.rejects(invoke(`database:${channel}`, { connection: { readOnly: true } }), /Alleen lezen/);
+  }
+});
 
 test('SQLite CSV export streams over 5,000 rows and 20 MB, preserving filters and order', { skip: !hasSqlite }, async (t) => {
   const directory = temporaryDirectory(t);
@@ -72,8 +105,8 @@ test('SQLite CSV export streams over 5,000 rows and 20 MB, preserving filters an
     INSERT INTO entries SELECT n, 'keep', hex(zeroblob(2048)) FROM numbers;
     INSERT INTO entries VALUES (6002, 'skip', 'excluded');
   `]);
-  const { handlers } = harness({ canceled: false, filePath });
-  await handlers.get('database:export-csv')(null, {
+  const { invoke } = harness({ canceled: false, filePath });
+  await invoke('database:export-csv', {
     connection: { type: 'sqlite', path: databasePath }, tableName: 'entries',
     columnFilter: [{ column: 'category', operator: '=', value: 'keep' }],
     sort: { column: 'id', direction: 'desc' }
@@ -88,7 +121,7 @@ test('SQLite CSV export streams over 5,000 rows and 20 MB, preserving filters an
 
 test('MariaDB CSV streams normalized values and always cleans up the connection', async (t) => {
   const filePath = path.join(temporaryDirectory(t), 'maria.csv');
-  const { context, handlers } = harness({ canceled: false, filePath });
+  const { context, invoke } = harness({ canceled: false, filePath });
   context.getMariaColumns = async () => [{ name: 'id', pk: 1 }, { name: 'text' }, { name: 'data' }];
   let cleaned = false;
   context.openMariaDbClient = async () => ({
@@ -101,17 +134,17 @@ test('MariaDB CSV streams normalized values and always cleans up the connection'
     } },
     cleanup: async () => { cleaned = true; }
   });
-  await handlers.get('database:export-csv')(null, { connection: { type: 'mariadb' }, tableName: 'entries' });
+  await invoke('database:export-csv', { connection: { type: 'mariadb' }, tableName: 'entries' });
   assert.equal(fs.readFileSync(filePath, 'utf8'), '"id","text","data"\r\n"9007199254740993","héllo,""world""\nnext","ff"\r\n');
   assert.equal(cleaned, true);
 });
 
 test('SQL result CSV exports every supplied row, including commas, quotes, newlines, nulls and Unicode', async (t) => {
   const filePath = path.join(temporaryDirectory(t), 'sql.csv');
-  const { context, handlers } = harness({ canceled: false, filePath });
+  const { context, invoke } = harness({ canceled: false, filePath });
   context.runSqlite = context.runMariaDb = () => { throw new Error('SQL results must not execute again'); };
   const rows = [{ title: 'héllo,"world"\nnext', count: null }, { title: 'last', count: 2 }];
-  await handlers.get('database:export-csv')(null, {
+  await invoke('database:export-csv', {
     connection: { type: 'sqlite' }, tableName: 'result', rows,
     columns: [{ name: 'title' }, { name: 'count' }]
   });
@@ -123,9 +156,9 @@ test('cancelled export does not query or write; failed export preserves existing
   const directory = temporaryDirectory(t);
   const filePath = path.join(directory, 'existing.csv');
   fs.writeFileSync(filePath, 'original');
-  const { context, handlers } = harness({ canceled: true });
+  const { context, invoke } = harness({ canceled: true });
   context.getSqliteColumns = () => { throw new Error('Cancelled export must not query'); };
-  const result = await handlers.get('database:export-csv')(null, { connection: { type: 'sqlite' }, tableName: 'entries' });
+  const result = await invoke('database:export-csv', { connection: { type: 'sqlite' }, tableName: 'entries' });
   assert.equal(result.canceled, true);
   await assert.rejects(writeCsv(filePath, (async function* () {
     yield 'partial output';

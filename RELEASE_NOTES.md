@@ -1,13 +1,12 @@
 # RemySQL {{tag}}
 
-## macOS-installatie
+## Beveiliging
 
-- De app krijgt tijdens het bouwen een geldige ad-hoc handtekening. macOS meldde eerder bij een gedownloade DMG dat RemySQL beschadigd was en naar de prullenmand moest; die melding is weg.
-- Gatekeeper vraagt nog wel om bevestiging, want de app is niet genotariseerd. Sleep de app naar Programma's en kies in Systeeminstellingen bij Privacy en beveiliging voor Toch openen, of draai `xattr -dr com.apple.quarantine /Applications/RemySQL.app`.
-- Staat er een Developer ID Application-certificaat in de keychain, dan wordt daar gewoon mee ondertekend en slaat de ad-hoc stap zichzelf over.
+- Electron bijgewerkt naar 45.8.3, electron-builder naar 26.18.0 en de MariaDB-driver naar 3.5.6. De npm-audit meldt geen bekende kwetsbaarheden in de vastgelegde dependencyboom.
+- Het appvenster draait in de Electron-sandbox. Alleen het hoofdvenster van RemySQL mag opdrachten aan het hoofdproces sturen. De app opent externe links alleen voor GitHub-releases van RemySQL.
+- De alleen-lezen-instelling blokkeert ook schrijfacties en eigen SQL in het hoofdproces.
+- SSH-verbindingsgegevens worden als afzonderlijke argumenten verwerkt. Bij interactieve SSH op Windows voer je het wachtwoord voortaan zelf in wanneer OpenSSH erom vraagt.
 
-## Releasescript
+## macOS
 
-- Het script opent de editor alleen nog in een echte terminal, zodat een release vanuit een script of CI niet meer vastloopt op vi.
-- Zonder terminal is een expliciete versie verplicht en wordt er niet meer om een bevestiging gevraagd.
-- Het versienummer wordt pas verhoogd nadat de release notes klaar zijn, zodat een afgebroken release geen half bijgewerkte package.json achterlaat.
+- Er zijn aparte DMG’s voor Apple Silicon en Intel. De apps zijn ad-hoc ondertekend. Bij de eerste start kan Gatekeeper om bevestiging vragen.

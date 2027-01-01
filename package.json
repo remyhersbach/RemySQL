@@ -1,7 +1,7 @@
 {
   "name": "remysql",
   "productName": "RemySQL",
-  "version": "0.2.20",
+  "version": "0.2.21",
   "description": "Een kleine Electron database-manager voor MariaDB en SQLite met tabs, filters en relatiesidebar.",
   "main": "src/main.js",
   "repository": {
@@ -25,6 +25,7 @@
   "build": {
     "appId": "com.remyhersbach.remysql",
     "afterPack": "scripts/sign-adhoc.js",
+    "npmRebuild": false,
     "copyright": "© 2025 Remy Hersbach",
     "directories": {
       "output": "dist"
@@ -89,13 +90,23 @@
     "node": ">=22.12.0"
   },
   "devDependencies": {
-    "electron": "^44.4.5",
-    "electron-builder": "^26.15.3"
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
-    "mariadb": "^3.5.4",
+    "mariadb": "^3.5.6",
     "node-pty": "^1.1.0"
+  },
+  "overrides": {
+    "@electron/universal": {
+      "minimatch@^9.0.3": "^11.0.33"
+    },
+    "app-builder-lib": {
+      "minimatch@^10.2.5": "^11.0.33",
+      "semver@~7.7.3": "^7.8.6"
+    },
+    "tar": "^8.2.4"
   }
 }

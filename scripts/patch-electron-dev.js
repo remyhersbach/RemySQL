@@ -2,8 +2,9 @@
 // Patches the local Electron.app bundle for development:
 //  - CFBundleName / CFBundleDisplayName → RemySQL  (dock tooltip, menus)
 //  - CFBundleExecutable → RemySQL                   (app switcher process name)
-//  - Symlinks MacOS/RemySQL → MacOS/Electron        (keeps npx electron working)
+//  - Renames the main executable to RemySQL and links MacOS/Electron to it
 //  - Updates electron/path.txt                      (keeps npx electron working)
+//  - Re-signs the macOS bundle after editing Info.plist
 //  - Makes node-pty's macOS spawn-helper executable (required for PTY sessions)
 // Runs automatically via "postinstall" in package.json.
 
@@ -14,12 +15,14 @@ require('electron');
 if (process.platform !== 'darwin') process.exit(0);
 
 const path = require('node:path');
-const { execFileSync, execSync } = require('node:child_process');
-const { chmodSync, existsSync, readdirSync, writeFileSync } = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { chmodSync, existsSync, lstatSync, readdirSync, renameSync, writeFileSync } = require('node:fs');
 
-const dist   = path.join(__dirname, '..', 'node_modules', 'electron', 'dist');
-const plist  = path.join(dist, 'Electron.app', 'Contents', 'Info.plist');
-const macos  = path.join(dist, 'Electron.app', 'Contents', 'MacOS');
+const bundle = path.join(__dirname, '..', 'node_modules', 'electron', 'dist', 'Electron.app');
+const plist  = path.join(bundle, 'Contents', 'Info.plist');
+const macos  = path.join(bundle, 'Contents', 'MacOS');
+const originalExecutable = path.join(macos, 'Electron');
+const renamedExecutable = path.join(macos, 'RemySQL');
 const pathtxt = path.join(__dirname, '..', 'node_modules', 'electron', 'path.txt');
 const buddy  = '/usr/libexec/PlistBuddy';
 
@@ -27,7 +30,11 @@ try {
   execFileSync(buddy, ['-c', 'Set :CFBundleName RemySQL', plist]);
   execFileSync(buddy, ['-c', 'Set :CFBundleDisplayName RemySQL', plist]);
   execFileSync(buddy, ['-c', 'Set :CFBundleExecutable RemySQL', plist]);
-  execSync(`ln -sf "${macos}/Electron" "${macos}/RemySQL"`);
+  if (existsSync(originalExecutable) && !lstatSync(originalExecutable).isSymbolicLink()) {
+    renameSync(originalExecutable, renamedExecutable);
+  }
+  execFileSync('/bin/ln', ['-sf', 'RemySQL', originalExecutable]);
+  execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', bundle]);
   writeFileSync(pathtxt, 'Electron.app/Contents/MacOS/RemySQL');
   console.log('Electron.app gepatcht → RemySQL');
 } catch (e) {
